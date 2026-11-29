@@ -9,12 +9,9 @@ import { apiRequest, authTokenOfCurrentUser } from '../support/api'
  * borrar, editar tests) y el backend las rechaza con 403 si se piden igual.
  *
  * IMPORTANTE: los tests del invitado necesitan `AUTH0_PASSWORD_B` en el `.env` de `snippet-ui`.
- * Si esa variable esta vacia el bloque se SALTEA en lugar de fallar, para que la suite no se ponga
- * roja por una credencial que no esta en el repositorio.
+ * Si faltan las credenciales de B, se saltea la spec.
  *
- * El usuario B tambien tiene que existir en el directorio de `permission-service`, que se alimenta
- * cuando cada persona inicia sesion: si B nunca entro a la aplicacion, el primer test falla con un
- * mensaje que lo dice.
+ * El setup inicia sesión como B y espera el registro de su perfil antes de compartir.
  */
 describe('Permisos de un invitado con solo lectura (US #7)', () => {
   const timestamp = Date.now()
@@ -26,12 +23,9 @@ describe('Permisos de un invitado con solo lectura (US #7)', () => {
   const usuarioB = Cypress.env('AUTH0_USERNAME_B') as string | undefined
   const passwordB = Cypress.env('AUTH0_PASSWORD_B') as string | undefined
 
-  /** Se completa en el setup y lo leen los tests del invitado. */
-  const compartido = { id: '', ownerId: '' }
+  let snippetCompartidoId: string
 
-  type SnippetCreado = { id: string, ownerId: string }
-  type UsuarioDelDirectorio = { id: string, name: string, email?: string | null }
-  type PaginaDeUsuarios = { content: UsuarioDelDirectorio[] }
+  type SnippetCreado = { id: string }
 
   const esperarTitulo = () =>
       cy.get('.MuiTypography-h6', { timeout: 15000 }).should('have.text', 'Printscript')
@@ -54,35 +48,6 @@ describe('Permisos de un invitado con solo lectura (US #7)', () => {
         return response.body as unknown as SnippetCreado
       })
 
-  /**
-   * Resuelve el id de Auth0 del invitado contra el directorio. Busca por la parte local del mail
-   * porque el perfil se registra con el nombre que trae el token, que no siempre es el mail entero.
-   */
-  const idDelInvitado = (token: string) => {
-    const termino = (usuarioB ?? '').split('@')[0]
-    return apiRequest({
-      method: 'GET',
-      url: '/api/users',
-      qs: { name: termino, page: 0, size: 10 },
-      token,
-    }).then((response) => {
-      expect(response.status, 'busqueda en el directorio de usuarios').to.eq(200)
-      const pagina = response.body as unknown as PaginaDeUsuarios
-      const encontrado = pagina.content.find((u) =>
-          u.email?.toLowerCase() === usuarioB?.toLowerCase() ||
-          u.name.toLowerCase().includes(termino.toLowerCase()),
-      )
-      if (!encontrado) {
-        throw new Error(
-            `El usuario ${usuarioB} no está en el directorio de permission-service. El directorio ` +
-            'se alimenta cuando cada persona inicia sesión, así que hay que entrar una vez a la ' +
-            'aplicación con ese usuario antes de correr esta spec.',
-        )
-      }
-      return encontrado.id
-    })
-  }
-
   const abrirDetalleCompartido = () => {
     cy.get('[data-testid="search-snippet-input"]').clear().type(snippetCompartido)
     cy.contains(snippetCompartido, { timeout: 15000 }).click()
@@ -91,45 +56,59 @@ describe('Permisos de un invitado con solo lectura (US #7)', () => {
     cy.get('#snippet-detail-editor', { timeout: 15000 }).scrollIntoView().should('be.visible')
   }
 
-  it('la dueña comparte un snippet con el invitado y lo ve en su propio listado', () => {
-    cy.loginToAuth0()
+  before(function () {
+    if (!usuarioB || !passwordB) {
+      cy.log('Faltan AUTH0_USERNAME_B o AUTH0_PASSWORD_B para la spec de permisos')
+      this.skip()
+      return
+    }
+
+    cy.loginToAuth0(usuarioB, passwordB)
+    cy.intercept('PUT', '/api/users/me').as('registrarInvitado')
     cy.visit('/')
-    esperarTitulo()
 
-    authTokenOfCurrentUser().then((token) => {
-      crearSnippet(token, snippetCompartido, contenidoOriginal).then((snippet) => {
-        compartido.id = snippet.id
-        compartido.ownerId = snippet.ownerId
+    cy.wait('@registrarInvitado', { responseTimeout: 15000 }).then(({ response }) => {
+      expect(response?.statusCode, 'registro del invitado en el directorio').to.eq(200)
+      const targetUserId = response?.body.id as string
+      expect(targetUserId, 'id del invitado registrado').to.be.a('string').and.not.be.empty
 
-        apiRequest({
-          method: 'POST',
-          url: `/api/snippets/${snippet.id}/test-cases`,
-          token,
-          body: { name: nombreDelCaso, inputs: [], expectedOutputs: ['42'] },
-        }).then((response) => {
-          expect(response.status, 'alta del test case que despues corre el invitado').to.eq(201)
-        })
+      cy.loginToAuth0()
+      cy.visit('/')
+      esperarTitulo()
 
-        idDelInvitado(token).then((targetUserId) => {
+      authTokenOfCurrentUser().then((token) => {
+        crearSnippet(token, snippetCompartido, contenidoOriginal).then(({ id }) => {
+          snippetCompartidoId = id
+
           apiRequest({
             method: 'POST',
-            url: `/api/permissions/${snippet.id}/share`,
+            url: `/api/snippets/${id}/test-cases`,
+            token,
+            body: { name: nombreDelCaso, inputs: [], expectedOutputs: ['42'] },
+          }).then((response) => {
+            expect(response.status, 'alta del caso de prueba del invitado').to.eq(201)
+          })
+
+          apiRequest({
+            method: 'POST',
+            url: `/api/permissions/${id}/share`,
             token,
             body: { targetUserId, level: 'READ' },
           }).then((response) => {
-            expect(response.status, `compartir ${snippetCompartido} con ${usuarioB}`).to.eq(200)
+            expect(response.status, 'compartir el snippet con el invitado').to.eq(200)
             expect(response.body).to.have.property('level', 'READ')
-            cy.log(`Snippet ${snippet.id} compartido con ${usuarioB} (${targetUserId}) en modo READ`)
           })
         })
-      })
 
-      // El segundo snippet es el control: nunca se comparte, asi que el invitado no debe verlo.
-      crearSnippet(token, snippetPrivado, 'let secreto: string = "solo de A";\nprintln(secreto);')
-          .then((snippet) => {
-            cy.log(`Snippet privado ${snippet.id} creado y deliberadamente no compartido`)
-          })
+        crearSnippet(token, snippetPrivado, 'let secreto: string = "solo de A";\nprintln(secreto);')
+      })
     })
+  })
+
+  it('la dueña ve el snippet compartido en su propio listado', () => {
+    cy.loginToAuth0()
+    cy.visit('/')
+    esperarTitulo()
 
     cy.get('[data-testid="search-snippet-input"]').clear().type(snippetCompartido)
     cy.contains('[data-testid="snippet-row"]', snippetCompartido, { timeout: 15000 })
@@ -137,14 +116,6 @@ describe('Permisos de un invitado con solo lectura (US #7)', () => {
   })
 
   describe('Sesión del invitado con permiso de solo lectura', () => {
-    before(function () {
-      if (!passwordB) {
-        cy.log('⚠️ AUTH0_PASSWORD_B está vacía en el .env: se saltean los tests del invitado')
-        cy.log('⚠️ Completá AUTH0_PASSWORD_B con la contraseña de ' + usuarioB + ' para correrlos')
-        this.skip()
-      }
-    })
-
     beforeEach(() => {
       cy.loginToAuth0(usuarioB, passwordB)
       cy.visit('/')
@@ -209,7 +180,7 @@ describe('Permisos de un invitado con solo lectura (US #7)', () => {
       authTokenOfCurrentUser().then((token) => {
         apiRequest({
           method: 'PUT',
-          url: `/api/snippets/${compartido.id}`,
+          url: `/api/snippets/${snippetCompartidoId}`,
           token,
           body: { content: 'println("cambio del invitado");' },
         }).then((response) => {
@@ -219,19 +190,19 @@ describe('Permisos de un invitado con solo lectura (US #7)', () => {
 
         apiRequest({
           method: 'POST',
-          url: `/api/permissions/${compartido.id}/share`,
+          url: `/api/permissions/${snippetCompartidoId}/share`,
           token,
           body: { targetUserId: 'auth0|cualquiera', level: 'READ' },
         }).then((response) => {
           expect(response.status, 'compartir como invitado').to.eq(403)
         })
 
-        apiRequest({ method: 'DELETE', url: `/api/snippets/${compartido.id}`, token }).then((response) => {
+        apiRequest({ method: 'DELETE', url: `/api/snippets/${snippetCompartidoId}`, token }).then((response) => {
           expect(response.status, 'borrar como invitado').to.eq(403)
           expect((response.body as { message?: string }).message).to.contain('Only the owner can delete this snippet')
         })
 
-        apiRequest({ method: 'GET', url: `/api/snippets/${compartido.id}/content`, token }).then((response) => {
+        apiRequest({ method: 'GET', url: `/api/snippets/${snippetCompartidoId}/content`, token }).then((response) => {
           expect(response.status, 'lectura del contenido como invitado').to.eq(200)
           const guardado = (response.body as unknown as { content: string }).content
           expect(guardado, 'el contenido guardado no cambió').to.eq(contenidoOriginal)
