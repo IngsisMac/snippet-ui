@@ -62,14 +62,10 @@ Authentication is already enabled: `App.tsx` is wrapped with `withAuthentication
 token from `getAccessTokenSilently` to every request. The adapter translates the backend
 contracts (Spring `Page`, upper-case compliance status, rules map) into the types this UI expects.
 
-Create a `.env` file with:
-```
-VITE_AUTH0_DOMAIN=<tenant>.<region>.auth0.com
-VITE_AUTH0_CLIENT_ID=<client_id of the SPA application>
-VITE_AUTH0_AUDIENCE=https://snippet-searcher.ingsis/
-```
-
-The `audience` is mandatory: without it Auth0 issues opaque tokens that the resource servers reject.
+The browser fetches `/auth-config.json` before starting Auth0. For Vite development I use
+`public/auth-config.json`. Compose mounts the Dev file from Infra. Swarm mounts a Docker
+config at the same URL. The three public fields are `domain`, the SPA's `clientId`, and
+the API `audience`. Cypress reads its own test environment separately.
 
 API calls go to the relative path `/api`, which NGINX routes to the services. During local
 development (`npm run dev` on port 5173) Vite proxies `/api` to the gateway on
