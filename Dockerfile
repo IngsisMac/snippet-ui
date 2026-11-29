@@ -1,5 +1,5 @@
 # Multi-stage Dockerfile for React Production Build (Regla de cátedra: estático con NGINX, prohibido devServer)
-FROM node:20-alpine AS build
+FROM node:24-alpine AS build
 
 WORKDIR /app
 COPY package*.json ./
